@@ -1,0 +1,302 @@
+diff --git a/include/bl_crypto.h b/include/bl_crypto.h
+index 7811650..3c5b27f 100644
+--- a/include/bl_crypto.h
++++ b/include/bl_crypto.h
+@@ -281,6 +281,23 @@ int bl_ed25519_validate(const uint8_t *hash,
+ 			uint32_t hash_len,
+ 			const uint8_t *signature);
+ 
++/**
++ * @brief Validate a FIPS 204 ML-DSA (44/65) signature via PSA Crypto (CRACEN).
++ *
++ * @param[in]  data        Firmware payload to validate.
++ * @param[in]  data_len    Length of firmware payload in bytes.
++ * @param[in]  public_key  Raw ML-DSA public key (1312B for ML-DSA-44, 1952B for ML-DSA-65).
++ * @param[in]  signature   Raw ML-DSA signature (2420B for ML-DSA-44, 3309B for ML-DSA-65).
++ *
++ * @retval 0         Signature is valid.
++ * @retval -EINVAL   Invalid parameter.
++ * @retval -ESIGINV  Signature verification failed.
++ */
++int bl_mldsa_validate(const uint8_t *data,
++		      uint32_t data_len,
++		      const uint8_t *public_key,
++		      const uint8_t *signature);
++
+ /**
+  * @brief Perform ED25519 key storage housekeeping operations.
+  *
+diff --git a/samples/bootloader/socs/nrf54l15_cpuapp_pqc.conf b/samples/bootloader/socs/nrf54l15_cpuapp_pqc.conf
+new file mode 100644
+index 0000000..92049bc
+--- /dev/null
++++ b/samples/bootloader/socs/nrf54l15_cpuapp_pqc.conf
+@@ -0,0 +1,18 @@
++# nRF54L15 NSIB Pure Post-Quantum (ML-DSA-44 via CRACEN PSA) configuration
++CONFIG_MAIN_STACK_SIZE=24576
++CONFIG_HEAP_MEM_POOL_SIZE=8192
++CONFIG_MBEDTLS_ENABLE_HEAP=y
++CONFIG_MBEDTLS_HEAP_SIZE=8192
++
++CONFIG_PSA_CRYPTO=y
++CONFIG_SB_CRYPTO_PSA_ML_DSA_44=y
++CONFIG_SB_CRYPTO_PSA_SHA256=y
++
++CONFIG_PSA_USE_CRACEN_HASH_DRIVER=y
++CONFIG_PSA_USE_CRACEN_ASYMMETRIC_SIGNATURE_DRIVER=y
++CONFIG_PSA_USE_CRACEN_AEAD_DRIVER=n
++CONFIG_PSA_USE_CRACEN_MAC_DRIVER=n
++CONFIG_PSA_USE_CRACEN_CIPHER_DRIVER=n
++CONFIG_SOC_NRF54LX_SKIP_GLITCHDETECTOR_DISABLE=y
++CONFIG_ISR_TABLES_LOCAL_DECLARATION=y
++CONFIG_LTO=y
+diff --git a/subsys/bootloader/bl_crypto/CMakeLists.txt b/subsys/bootloader/bl_crypto/CMakeLists.txt
+index 667ce89..a2aac6e 100644
+--- a/subsys/bootloader/bl_crypto/CMakeLists.txt
++++ b/subsys/bootloader/bl_crypto/CMakeLists.txt
+@@ -22,6 +22,8 @@ elseif(CONFIG_SB_CRYPTO_NO_ECDSA_SECP256R1)
+   # Do nothing
+ elseif(CONFIG_SB_CRYPTO_PSA_ED25519)
+   zephyr_library_sources(bl_crypto_ed25519.c)
++elseif(CONFIG_SB_CRYPTO_PSA_ML_DSA_44 OR CONFIG_SB_CRYPTO_PSA_ML_DSA_65)
++  zephyr_library_sources(bl_crypto_mldsa.c)
+ else()
+   message(FATAL_ERROR "No signature implementation chosen for bootloader.")
+ endif()
+@@ -37,6 +39,8 @@ elseif(CONFIG_SB_CRYPTO_CLIENT_SHA256)
+   zephyr_library_sources(../bl_crypto_client/bl_crypto_client.c)
+ elseif(CONFIG_SB_CRYPTO_NO_SHA256 OR CONFIG_SB_CRYPTO_NONE)
+   # Do nothing
++elseif(CONFIG_SB_CRYPTO_PSA_SHA256)
++  zephyr_library_sources(bl_crypto_psa_sha256.c)
+ elseif(CONFIG_SB_CRYPTO_PSA_SHA512)
+   zephyr_library_sources(bl_crypto_sha512.c)
+ else()
+diff --git a/subsys/bootloader/bl_crypto/Kconfig b/subsys/bootloader/bl_crypto/Kconfig
+index b1c6216..c97cc90 100644
+--- a/subsys/bootloader/bl_crypto/Kconfig
++++ b/subsys/bootloader/bl_crypto/Kconfig
+@@ -22,6 +22,12 @@ config SB_ED25519
+ config SB_RSA_PSS2048
+ 	bool
+ 
++config SB_ML_DSA_44
++	bool
++
++config SB_ML_DSA_65
++	bool
++
+ config SB_SHA256
+ 	bool
+ 
+@@ -33,12 +39,16 @@ config SB_SIGNATURE_LEN
+ 	default 64 if SB_ECDSA_SECP256R1
+ 	default 64 if SB_ED25519
+ 	default 256 if SB_RSA_PSS2048
++	default 2420 if SB_ML_DSA_44
++	default 3309 if SB_ML_DSA_65
+ 
+ config SB_PUBLIC_KEY_LEN
+ 	int
+ 	default 64 if SB_ECDSA_SECP256R1
+ 	default 32 if SB_ED25519
+ 	default 256 if SB_RSA_PSS2048
++	default 1312 if SB_ML_DSA_44
++	default 1952 if SB_ML_DSA_65
+ 
+ config SB_HASH_LEN
+ 	def_int 64 if SB_SHA512
+@@ -91,6 +101,32 @@ config SB_CRYPTO_PSA_ED25519
+ 	help
+ 	  Use PSA crypto for ed25519 support.
+ 
++config SB_CRYPTO_PSA_ML_DSA_44
++	bool "PSA ML-DSA-44 (FIPS 204) post-quantum signature support"
++	depends on PSA_CRYPTO
++	select SB_ML_DSA_44
++	select PSA_WANT_ALG_ML_DSA
++	select PSA_WANT_KEY_TYPE_ML_DSA_PUBLIC_KEY
++	select PSA_WANT_ML_DSA_KEY_SIZE_44
++	select PSA_WANT_ALG_SHAKE128
++	select PSA_WANT_ALG_SHAKE256
++	help
++	  Use PSA Crypto (nRF54L15 CRACEN) for pure post-quantum ML-DSA-44
++	  signature verification. No classical EC/RSA algorithms required.
++
++config SB_CRYPTO_PSA_ML_DSA_65
++	bool "PSA ML-DSA-65 (FIPS 204) post-quantum signature support"
++	depends on PSA_CRYPTO
++	select SB_ML_DSA_65
++	select PSA_WANT_ALG_ML_DSA
++	select PSA_WANT_KEY_TYPE_ML_DSA_PUBLIC_KEY
++	select PSA_WANT_ML_DSA_KEY_SIZE_65
++	select PSA_WANT_ALG_SHAKE128
++	select PSA_WANT_ALG_SHAKE256
++	help
++	  Use PSA Crypto (nRF54L15 CRACEN) for pure post-quantum ML-DSA-65
++	  signature verification. No classical EC/RSA algorithms required.
++
+ 	#config SB_CRYPTO_OBERON_RSA_2048
+ 	#	bool #"Software RSA-PSS 2048-bits"
+ 	#	select NRF_OBERON
+@@ -127,6 +163,7 @@ endchoice
+ 
+ choice SB_CRYPTO_HASH
+ 	prompt "Hashing Implementation"
++	default SB_CRYPTO_PSA_SHA256 if SB_CRYPTO_PSA_ML_DSA_44 || SB_CRYPTO_PSA_ML_DSA_65
+ 	default SB_CRYPTO_NONE if SB_CRYPTO_PSA_ED25519
+ 	default SB_CRYPTO_NO_SHA256 if !IS_SECURE_BOOTLOADER
+ 	default SB_CRYPTO_CC310_SHA256 if HAS_HW_NRF_CC310
+@@ -164,6 +201,14 @@ config SB_CRYPTO_NONE
+ 	help
+ 	  No hash will be present in the image.
+ 
++config SB_CRYPTO_PSA_SHA256
++	bool "PSA SHA256 support"
++	depends on PSA_CRYPTO
++	select SB_SHA256
++	select PSA_WANT_ALG_SHA_256
++	help
++	  Use PSA crypto (CRACEN) for SHA-256 hashing of RoT public keys.
++
+ config SB_CRYPTO_PSA_SHA512
+ 	bool "PSA SHA512 support"
+ 	depends on PSA_CRYPTO
+diff --git a/subsys/bootloader/bl_crypto/bl_crypto.c b/subsys/bootloader/bl_crypto/bl_crypto.c
+index 193223d..88eb3d5 100644
+--- a/subsys/bootloader/bl_crypto/bl_crypto.c
++++ b/subsys/bootloader/bl_crypto/bl_crypto.c
+@@ -72,6 +72,8 @@ static int verify_signature(const uint8_t *data, uint32_t data_len,
+ 	return bl_secp256r1_validate(hash2, CONFIG_SB_HASH_LEN, public_key, signature);
+ #elif defined(CONFIG_SB_ED25519)
+ 	return bl_ed25519_validate(data, data_len, signature);
++#elif defined(CONFIG_SB_ML_DSA_44) || defined(CONFIG_SB_ML_DSA_65)
++	return bl_mldsa_validate(data, data_len, public_key, signature);
+ #else
+ #error "Unsupported signature type selected"
+ #endif
+diff --git a/subsys/bootloader/bl_crypto/bl_crypto_mldsa.c b/subsys/bootloader/bl_crypto/bl_crypto_mldsa.c
+new file mode 100644
+index 0000000..b969725
+--- /dev/null
++++ b/subsys/bootloader/bl_crypto/bl_crypto_mldsa.c
+@@ -0,0 +1,56 @@
++/*
++ * Copyright (c) 2026 Nordic Semiconductor ASA (Local PQC PoC)
++ *
++ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
++ */
++
++#include <errno.h>
++#include <zephyr/types.h>
++#include <bl_crypto.h>
++#include "bl_crypto_internal.h"
++#include <psa/crypto.h>
++#include <zephyr/logging/log.h>
++
++LOG_MODULE_REGISTER(sb_crypto_mldsa, CONFIG_SB_CRYPTO_LOG_LEVEL);
++
++int bl_mldsa_validate(const uint8_t *data, uint32_t data_len,
++		      const uint8_t *public_key, const uint8_t *signature)
++{
++	psa_status_t status;
++	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
++	psa_key_id_t kid = PSA_KEY_ID_NULL;
++
++	if (!data || (data_len == 0U) || !public_key || !signature) {
++		return -EINVAL;
++	}
++
++	status = psa_crypto_init();
++	if (status != PSA_SUCCESS) {
++		LOG_ERR("PSA crypto init failed: %d", (int)status);
++		return -EIO;
++	}
++
++	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_VERIFY_MESSAGE);
++	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
++	psa_set_key_algorithm(&attr, PSA_ALG_ML_DSA);
++	psa_set_key_type(&attr, PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY);
++
++	status = psa_import_key(&attr, public_key, CONFIG_SB_PUBLIC_KEY_LEN, &kid);
++	psa_reset_key_attributes(&attr);
++	if (status != PSA_SUCCESS) {
++		LOG_ERR("PSA ML-DSA key import failed: %d", (int)status);
++		return -EIO;
++	}
++
++	status = psa_verify_message(kid, PSA_ALG_ML_DSA,
++				    data, data_len,
++				    signature, CONFIG_SB_SIGNATURE_LEN);
++	(void)psa_destroy_key(kid);
++
++	if (status != PSA_SUCCESS) {
++		LOG_ERR("ML-DSA signature verification failed: %d", (int)status);
++		return -ESIGINV;
++	}
++
++	return 0;
++}
+diff --git a/subsys/bootloader/bl_crypto/bl_crypto_psa_sha256.c b/subsys/bootloader/bl_crypto/bl_crypto_psa_sha256.c
+new file mode 100644
+index 0000000..acaf548
+--- /dev/null
++++ b/subsys/bootloader/bl_crypto/bl_crypto_psa_sha256.c
+@@ -0,0 +1,35 @@
++/*
++ * Copyright (c) 2026 Nordic Semiconductor ASA (Local PQC PoC)
++ *
++ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
++ */
++
++#include <errno.h>
++#include <zephyr/types.h>
++#include <bl_crypto.h>
++#include "bl_crypto_internal.h"
++#include <psa/crypto.h>
++
++int get_hash(uint8_t *hash, const uint8_t *data, uint32_t data_len, bool external)
++{
++	ARG_UNUSED(external);
++	size_t hash_len = 0;
++	psa_status_t status;
++
++	if (!hash || !data || data_len == 0U) {
++		return -EINVAL;
++	}
++
++	status = psa_crypto_init();
++	if (status != PSA_SUCCESS) {
++		return -EIO;
++	}
++
++	status = psa_hash_compute(PSA_ALG_SHA_256, data, data_len,
++				  hash, CONFIG_SB_HASH_LEN, &hash_len);
++	if (status != PSA_SUCCESS || hash_len != CONFIG_SB_HASH_LEN) {
++		return -EIO;
++	}
++
++	return 0;
++}
+diff --git a/subsys/bootloader/bl_validation/Kconfig b/subsys/bootloader/bl_validation/Kconfig
+index 3045c20..d139ff0 100644
+--- a/subsys/bootloader/bl_validation/Kconfig
++++ b/subsys/bootloader/bl_validation/Kconfig
+@@ -29,6 +29,8 @@ config SB_VALIDATION_POINTER_MAGIC
+ config SB_VALIDATION_INFO_CRYPTO_ID
+ 	int
+ 	range 0 255
++	default 4 if SB_ML_DSA_44
++	default 5 if SB_ML_DSA_65
+ 	default 1 # if SB_ECDSA_SECP256R1 && SB_SHA256
+ 	help
+ 	  The algorithm used for signing the firmware (8 bits).
+@@ -63,7 +65,7 @@ config SB_VALIDATION_METADATA_OFFSET
+ 
+ config SB_VALIDATION_STRUCT_HAS_HASH
+ 	bool
+-	default y if !SB_CRYPTO_PSA_ED25519
++	default y if !SB_CRYPTO_PSA_ED25519 && !SB_ML_DSA_44 && !SB_ML_DSA_65
+ 	help
+ 	  Set if the struct should contain the hash field.
+ 

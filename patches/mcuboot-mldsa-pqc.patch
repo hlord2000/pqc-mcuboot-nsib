@@ -1,0 +1,686 @@
+diff --git a/boot/bootutil/include/bootutil/caps.h b/boot/bootutil/include/bootutil/caps.h
+index 3227f7e..ab460cc 100644
+--- a/boot/bootutil/include/bootutil/caps.h
++++ b/boot/bootutil/include/bootutil/caps.h
+@@ -54,6 +54,8 @@ uint32_t bootutil_get_caps(void);
+ #define BOOTUTIL_CAP_HW_ROLLBACK_PROT       (1<<18)
+ #define BOOTUTIL_CAP_ECDSA_P384             (1<<19)
+ #define BOOTUTIL_CAP_SWAP_USING_OFFSET      (1<<20)
++#define BOOTUTIL_CAP_ML_DSA_44              (1<<21)
++#define BOOTUTIL_CAP_ML_DSA_65              (1<<22)
+ 
+ /*
+  * Query the number of images this bootloader is configured for.  This
+diff --git a/boot/bootutil/include/bootutil/image.h b/boot/bootutil/include/bootutil/image.h
+index 63dbac6..33bbf40 100644
+--- a/boot/bootutil/include/bootutil/image.h
++++ b/boot/bootutil/include/bootutil/image.h
+@@ -109,6 +109,8 @@ extern "C" {
+ #define IMAGE_TLV_SIG_PURE          0x25    /* Indicator that attached signature has been prepared
+                                              * over image rather than its digest.
+                                              */
++#define IMAGE_TLV_ML_DSA_44         0x26    /* ML-DSA-44 (FIPS 204) signature of hash output */
++#define IMAGE_TLV_ML_DSA_65         0x27    /* ML-DSA-65 (FIPS 204) signature of hash output */
+ #define IMAGE_TLV_ENC_RSA2048       0x30    /* Key encrypted with RSA-OAEP-2048 */
+ #define IMAGE_TLV_ENC_KW            0x31    /* Key encrypted with AES-KW 128 or 256*/
+ #define IMAGE_TLV_ENC_EC256         0x32    /* Key encrypted with ECIES-EC256 */
+diff --git a/boot/bootutil/src/bootutil_find_key.c b/boot/bootutil/src/bootutil_find_key.c
+index 0d95800..03bf749 100644
+--- a/boot/bootutil/src/bootutil_find_key.c
++++ b/boot/bootutil/src/bootutil_find_key.c
+@@ -42,7 +42,9 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
+     defined(MCUBOOT_SIGN_EC256)     || \
+     defined(MCUBOOT_SIGN_EC384)     || \
+     defined(MCUBOOT_SIGN_EC)        || \
+-    defined(MCUBOOT_SIGN_ED25519)
++    defined(MCUBOOT_SIGN_ED25519)   || \
++    defined(MCUBOOT_SIGN_ML_DSA_44) || \
++    defined(MCUBOOT_SIGN_ML_DSA_65)
+ #define EXPECTED_SIG_TLV
+ #else
+     /* no signing, sha256 digest only */
+diff --git a/boot/bootutil/src/caps.c b/boot/bootutil/src/caps.c
+index f1cf63c..14dbe72 100644
+--- a/boot/bootutil/src/caps.c
++++ b/boot/bootutil/src/caps.c
+@@ -41,6 +41,12 @@ uint32_t bootutil_get_caps(void)
+ #if defined(MCUBOOT_SIGN_ED25519)
+     res |= BOOTUTIL_CAP_ED25519;
+ #endif
++#if defined(MCUBOOT_SIGN_ML_DSA_44)
++    res |= BOOTUTIL_CAP_ML_DSA_44;
++#endif
++#if defined(MCUBOOT_SIGN_ML_DSA_65)
++    res |= BOOTUTIL_CAP_ML_DSA_65;
++#endif
+ #if defined(MCUBOOT_OVERWRITE_ONLY)
+     res |= BOOTUTIL_CAP_OVERWRITE_UPGRADE;
+ #elif defined(MCUBOOT_SWAP_USING_MOVE)
+diff --git a/boot/bootutil/src/image_mldsa.c b/boot/bootutil/src/image_mldsa.c
+new file mode 100644
+index 0000000..280d817
+--- /dev/null
++++ b/boot/bootutil/src/image_mldsa.c
+@@ -0,0 +1,89 @@
++/*
++ * Copyright (c) 2026 Nordic Semiconductor ASA
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "mcuboot_config/mcuboot_config.h"
++
++#if defined(MCUBOOT_SIGN_ML_DSA_44) || defined(MCUBOOT_SIGN_ML_DSA_65)
++#include "bootutil/sign_key.h"
++#include "bootutil/bootutil_log.h"
++#include "bootutil/crypto/sha.h"
++#include "bootutil_priv.h"
++
++BOOT_LOG_MODULE_DECLARE(mcuboot);
++
++#if defined(MCUBOOT_SIGN_ML_DSA_44)
++#define ML_DSA_PUBKEY_LEN 1312
++#define ML_DSA_SIG_LEN    2420
++#elif defined(MCUBOOT_SIGN_ML_DSA_65)
++#define ML_DSA_PUBKEY_LEN 1952
++#define ML_DSA_SIG_LEN    3309
++#endif
++
++extern int ML_DSA_verify(const uint8_t *message, size_t message_len,
++                         const uint8_t *signature, size_t signature_len,
++                         const uint8_t *public_key, size_t public_key_len);
++
++static fih_ret
++bootutil_verify(uint8_t *buf, uint32_t blen,
++                uint8_t *sig, size_t slen,
++                uint8_t key_id)
++{
++    int rc;
++    FIH_DECLARE(fih_rc, FIH_FAILURE);
++    const uint8_t *pubkey;
++    unsigned int pubkey_len;
++
++    BOOT_LOG_DBG("bootutil_verify: ML-DSA key_id %d", (int)key_id);
++
++    if (slen != ML_DSA_SIG_LEN) {
++        BOOT_LOG_ERR("bootutil_verify: expected ML-DSA sig len %u, got %u",
++                     (unsigned int)ML_DSA_SIG_LEN, (unsigned int)slen);
++        FIH_SET(fih_rc, FIH_FAILURE);
++        goto out;
++    }
++
++    if (key_id >= bootutil_key_cnt) {
++        FIH_SET(fih_rc, FIH_FAILURE);
++        goto out;
++    }
++
++    pubkey = bootutil_keys[key_id].key;
++    pubkey_len = *bootutil_keys[key_id].len;
++
++    if (pubkey_len != ML_DSA_PUBKEY_LEN) {
++        BOOT_LOG_ERR("bootutil_verify: expected ML-DSA pubkey len %u, got %u",
++                     (unsigned int)ML_DSA_PUBKEY_LEN, pubkey_len);
++        FIH_SET(fih_rc, FIH_FAILURE);
++        goto out;
++    }
++
++    rc = ML_DSA_verify(buf, blen, sig, slen, pubkey, pubkey_len);
++    if (rc == 1) {
++        FIH_SET(fih_rc, FIH_SUCCESS);
++    }
++
++out:
++    FIH_RET(fih_rc);
++}
++
++fih_ret
++bootutil_verify_sig(uint8_t *hash, uint32_t hlen, uint8_t *sig, size_t slen,
++                    uint8_t key_id)
++{
++    FIH_DECLARE(fih_rc, FIH_FAILURE);
++
++    if (hlen != IMAGE_HASH_SIZE) {
++        FIH_RET(fih_rc);
++    }
++
++    FIH_CALL(bootutil_verify, fih_rc, hash, hlen, sig, slen, key_id);
++    FIH_RET(fih_rc);
++}
++
++#endif /* MCUBOOT_SIGN_ML_DSA_44 || MCUBOOT_SIGN_ML_DSA_65 */
+diff --git a/boot/bootutil/src/image_validate.c b/boot/bootutil/src/image_validate.c
+index 3204861..702a181 100644
+--- a/boot/bootutil/src/image_validate.c
++++ b/boot/bootutil/src/image_validate.c
+@@ -81,7 +81,9 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
+ #if (defined(MCUBOOT_SIGN_RSA)      + \
+      defined(MCUBOOT_SIGN_EC256)    + \
+      defined(MCUBOOT_SIGN_EC384)    + \
+-     defined(MCUBOOT_SIGN_ED25519)) > 1
++     defined(MCUBOOT_SIGN_ED25519)  + \
++     defined(MCUBOOT_SIGN_ML_DSA_44) + \
++     defined(MCUBOOT_SIGN_ML_DSA_65)) > 1
+ #error "Only a single signature type is supported!"
+ #endif
+ 
+@@ -105,6 +107,14 @@ BOOT_LOG_MODULE_DECLARE(mcuboot);
+ #    define EXPECTED_SIG_TLV IMAGE_TLV_ED25519
+ #    define SIG_BUF_SIZE 64
+ #    define EXPECTED_SIG_LEN(x) ((x) == SIG_BUF_SIZE)
++#elif defined(MCUBOOT_SIGN_ML_DSA_44)
++#    define EXPECTED_SIG_TLV IMAGE_TLV_ML_DSA_44
++#    define SIG_BUF_SIZE 2420
++#    define EXPECTED_SIG_LEN(x) ((x) == SIG_BUF_SIZE)
++#elif defined(MCUBOOT_SIGN_ML_DSA_65)
++#    define EXPECTED_SIG_TLV IMAGE_TLV_ML_DSA_65
++#    define SIG_BUF_SIZE 3309
++#    define EXPECTED_SIG_LEN(x) ((x) == SIG_BUF_SIZE)
+ #else
+ #    define SIG_BUF_SIZE 32 /* no signing, sha256 digest only */
+ #endif
+@@ -195,6 +205,8 @@ static const uint16_t allowed_unprot_tlvs[] = {
+      IMAGE_TLV_ECDSA_SIG,
+      IMAGE_TLV_RSA3072_PSS,
+      IMAGE_TLV_ED25519,
++     IMAGE_TLV_ML_DSA_44,
++     IMAGE_TLV_ML_DSA_65,
+ #if defined(MCUBOOT_SIGN_PURE)
+      IMAGE_TLV_SIG_PURE,
+ #endif
+@@ -247,7 +259,11 @@ bootutil_img_validate(struct boot_loader_state *state,
+ #endif
+ #endif /* EXPECTED_SIG_TLV */
+     struct image_tlv_iter it;
++#if SIG_BUF_SIZE > 512
++    static uint8_t buf[SIG_BUF_SIZE];
++#else
+     uint8_t buf[SIG_BUF_SIZE];
++#endif
+ #if defined(EXPECTED_HASH_TLV) && !defined(MCUBOOT_SIGN_PURE)
+     int image_hash_valid = 0;
+     uint8_t hash[IMAGE_HASH_SIZE];
+diff --git a/boot/bootutil/src/mldsa_psa.c b/boot/bootutil/src/mldsa_psa.c
+new file mode 100644
+index 0000000..9a48997
+--- /dev/null
++++ b/boot/bootutil/src/mldsa_psa.c
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (c) 2026 Nordic Semiconductor ASA
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#include <stddef.h>
++#include <stdint.h>
++
++#include <mcuboot_config/mcuboot_config.h>
++#include "bootutil/bootutil_log.h"
++
++#include <psa/crypto.h>
++#include <psa/crypto_types.h>
++#include <zephyr/kernel.h>
++
++BOOT_LOG_MODULE_REGISTER(mldsa_psa);
++
++int ML_DSA_verify(const uint8_t *message, size_t message_len,
++                  const uint8_t *signature, size_t signature_len,
++                  const uint8_t *public_key, size_t public_key_len)
++{
++    psa_status_t status = PSA_ERROR_BAD_STATE;
++    psa_key_attributes_t key_attr = PSA_KEY_ATTRIBUTES_INIT;
++    psa_key_id_t kid = PSA_KEY_ID_NULL;
++    int ret = 0;
++    uint32_t t0, t1;
++    uint64_t dt_us;
++#if defined(MCUBOOT_SIGN_ML_DSA_44)
++    const int ml_dsa_level = 44;
++#elif defined(MCUBOOT_SIGN_ML_DSA_65)
++    const int ml_dsa_level = 65;
++#else
++    const int ml_dsa_level = 0;
++#endif
++
++    status = psa_crypto_init();
++    if (status != PSA_SUCCESS) {
++        BOOT_LOG_ERR("PQC ML-DSA: psa_crypto_init failed (%d)", (int)status);
++        return 0;
++    }
++
++    psa_set_key_type(&key_attr, PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY);
++    psa_set_key_usage_flags(&key_attr, PSA_KEY_USAGE_VERIFY_MESSAGE);
++    psa_set_key_lifetime(&key_attr, PSA_KEY_LIFETIME_VOLATILE);
++    psa_set_key_algorithm(&key_attr, PSA_ALG_ML_DSA);
++
++    status = psa_import_key(&key_attr, public_key, public_key_len, &kid);
++    psa_reset_key_attributes(&key_attr);
++    if (status != PSA_SUCCESS) {
++        BOOT_LOG_ERR("PQC ML-DSA-%d: psa_import_key failed (%d)", ml_dsa_level, (int)status);
++        return 0;
++    }
++
++    t0 = k_cycle_get_32();
++    status = psa_verify_message(kid, PSA_ALG_ML_DSA,
++                                message, message_len,
++                                signature, signature_len);
++    t1 = k_cycle_get_32();
++    dt_us = k_cyc_to_us_floor64(t1 - t0);
++
++    if (status != PSA_SUCCESS) {
++        BOOT_LOG_ERR("PQC ML-DSA-%d verify FAILED (%d) in %u us",
++                     ml_dsa_level, (int)status, (unsigned int)dt_us);
++        ret = 0;
++    } else {
++        BOOT_LOG_INF("PQC ML-DSA-%d verify PASSED in %u us",
++                     ml_dsa_level, (unsigned int)dt_us);
++        ret = 1;
++    }
++
++    status = psa_destroy_key(kid);
++    if (status != PSA_SUCCESS) {
++        BOOT_LOG_WRN("PQC ML-DSA-%d: psa_destroy_key failed (%d)", ml_dsa_level, (int)status);
++    }
++
++    return ret;
++}
+diff --git a/boot/zephyr/CMakeLists.txt b/boot/zephyr/CMakeLists.txt
+index 2109642..da65ea1 100644
+--- a/boot/zephyr/CMakeLists.txt
++++ b/boot/zephyr/CMakeLists.txt
+@@ -121,6 +121,7 @@ zephyr_library_sources(
+   ${BOOT_DIR}/bootutil/src/image_rsa_nrf.c
+   ${BOOT_DIR}/bootutil/src/image_ecdsa.c
+   ${BOOT_DIR}/bootutil/src/image_ed25519.c
++  ${BOOT_DIR}/bootutil/src/image_mldsa.c
+   ${BOOT_DIR}/bootutil/src/bootutil_misc.c
+   ${BOOT_DIR}/bootutil/src/bootutil_area.c
+   ${BOOT_DIR}/bootutil/src/bootutil_loader.c
+@@ -360,6 +361,11 @@ elseif(CONFIG_BOOT_SIGNATURE_TYPE_ED25519 OR CONFIG_BOOT_ENCRYPT_X25519)
+       )
+     endif()
+   endif()
++elseif(CONFIG_BOOT_SIGNATURE_TYPE_ML_DSA)
++  zephyr_include_directories(include)
++  zephyr_library_sources(
++    ${BOOT_DIR}/bootutil/src/mldsa_psa.c
++  )
+ endif()
+ 
+ if(NOT CONFIG_BOOT_ED25519_PSA AND NOT CONFIG_BOOT_ECDSA_PSA)
+@@ -854,6 +860,10 @@ if(SYSBUILD)
+       set(boot_tlv_estimate 150)
+     elseif(CONFIG_BOOT_SIGNATURE_TYPE_ED25519)
+       set(boot_tlv_estimate 144)
++    elseif(CONFIG_BOOT_SIGNATURE_TYPE_ML_DSA_44)
++      set(boot_tlv_estimate 2520)
++    elseif(CONFIG_BOOT_SIGNATURE_TYPE_ML_DSA_65)
++      set(boot_tlv_estimate 3410)
+     else()
+       set(boot_tlv_estimate 40)
+     endif()
+diff --git a/boot/zephyr/Kconfig b/boot/zephyr/Kconfig
+index ad0dc4b..ba6c4c7 100644
+--- a/boot/zephyr/Kconfig
++++ b/boot/zephyr/Kconfig
+@@ -430,8 +430,42 @@ config BOOT_KEY_IMPORT_BYPASS_ASN
+ 	  the ASN.1 processing.
+ endif
+ 
++config BOOT_SIGNATURE_TYPE_ML_DSA_44
++	bool "Post-Quantum ML-DSA-44 (FIPS 204, NIST Level 2) via PSA Crypto"
++	select BOOT_USE_PSA_CRYPTO
++	select BOOT_IMG_HASH_ALG_SHA256_ALLOW
++	select MBEDTLS_ENABLE_HEAP if !PSA_CORE_LITE
++	select PSA_WANT_ALG_ML_DSA
++	select PSA_WANT_KEY_TYPE_ML_DSA_PUBLIC_KEY
++	select PSA_WANT_ML_DSA_KEY_SIZE_44
++	select PSA_WANT_ALG_SHAKE128
++	select PSA_WANT_ALG_SHAKE256
++	help
++	  Pure Post-Quantum ML-DSA-44 (FIPS 204) image signature verification
++	  over the image SHA-256 hash using PSA Crypto (CRACEN on nRF54L15).
++	  No classical EC or RSA code is compiled.
++
++config BOOT_SIGNATURE_TYPE_ML_DSA_65
++	bool "Post-Quantum ML-DSA-65 (FIPS 204, NIST Level 3) via PSA Crypto"
++	select BOOT_USE_PSA_CRYPTO
++	select BOOT_IMG_HASH_ALG_SHA256_ALLOW
++	select MBEDTLS_ENABLE_HEAP if !PSA_CORE_LITE
++	select PSA_WANT_ALG_ML_DSA
++	select PSA_WANT_KEY_TYPE_ML_DSA_PUBLIC_KEY
++	select PSA_WANT_ML_DSA_KEY_SIZE_65
++	select PSA_WANT_ALG_SHAKE128
++	select PSA_WANT_ALG_SHAKE256
++	help
++	  Pure Post-Quantum ML-DSA-65 (FIPS 204) image signature verification
++	  over the image SHA-256 hash using PSA Crypto (CRACEN on nRF54L15).
++	  No classical EC or RSA code is compiled.
++
+ endchoice
+ 
++config BOOT_SIGNATURE_TYPE_ML_DSA
++	bool
++	default y if BOOT_SIGNATURE_TYPE_ML_DSA_44 || BOOT_SIGNATURE_TYPE_ML_DSA_65
++
+ config BOOT_BYPASS_KEY_MATCH
+ 	bool "Do not match TLV key hash against built in key"
+ 	depends on !BOOT_SIGNATURE_TYPE_NONE
+diff --git a/boot/zephyr/include/mcuboot_config/mcuboot_config.h b/boot/zephyr/include/mcuboot_config/mcuboot_config.h
+index 6f273e5..f92ac9b 100644
+--- a/boot/zephyr/include/mcuboot_config/mcuboot_config.h
++++ b/boot/zephyr/include/mcuboot_config/mcuboot_config.h
+@@ -24,6 +24,10 @@
+ #define MCUBOOT_SIGN_EC256
+ #elif defined(CONFIG_BOOT_SIGNATURE_TYPE_ED25519)
+ #define MCUBOOT_SIGN_ED25519
++#elif defined(CONFIG_BOOT_SIGNATURE_TYPE_ML_DSA_44)
++#define MCUBOOT_SIGN_ML_DSA_44
++#elif defined(CONFIG_BOOT_SIGNATURE_TYPE_ML_DSA_65)
++#define MCUBOOT_SIGN_ML_DSA_65
+ #endif
+ 
+ #if defined(CONFIG_BOOT_USE_TINYCRYPT)
+diff --git a/boot/zephyr/keys.c b/boot/zephyr/keys.c
+index 3f84da1..63fc17d 100644
+--- a/boot/zephyr/keys.c
++++ b/boot/zephyr/keys.c
+@@ -30,7 +30,8 @@
+ #include <zephyr/sys/util.h>
+ 
+ #if !defined(MCUBOOT_HW_KEY)
+-#if defined(MCUBOOT_SIGN_RSA) || defined(MCUBOOT_SIGN_EC256) || defined(MCUBOOT_SIGN_ED25519)
++#if defined(MCUBOOT_SIGN_RSA) || defined(MCUBOOT_SIGN_EC256) || defined(MCUBOOT_SIGN_ED25519) || \
++    defined(MCUBOOT_SIGN_ML_DSA_44) || defined(MCUBOOT_SIGN_ML_DSA_65)
+ #define HAVE_KEYS
+ 
+ #ifndef MCUBOOT_SIGN_KEY_COUNT
+@@ -46,6 +47,8 @@
+ #  define BOOT_KEY_PRIMARY ecdsa_pub_key
+ #elif defined(MCUBOOT_SIGN_ED25519)
+ #  define BOOT_KEY_PRIMARY ed25519_pub_key
++#elif defined(MCUBOOT_SIGN_ML_DSA_44) || defined(MCUBOOT_SIGN_ML_DSA_65)
++#  define BOOT_KEY_PRIMARY mldsa_pub_key
+ #endif
+ 
+ #define BOOT_KEY_NAME(N) BOOT_KEY_CAT(BOOT_KEY_PRIMARY, BOOT_KEY_CAT(_, N))
+diff --git a/scripts/imgtool/image.py b/scripts/imgtool/image.py
+index 3ca6a68..35c7a0a 100755
+--- a/scripts/imgtool/image.py
++++ b/scripts/imgtool/image.py
+@@ -80,6 +80,8 @@ TLV_VALUES = {
+         'RSA3072': 0x23,
+         'ED25519': 0x24,
+         'SIG_PURE': 0x25,
++        'ML_DSA_44': 0x26,
++        'ML_DSA_65': 0x27,
+         'ENCRSA2048': 0x30,
+         'ENCKW': 0x31,
+         'ENCEC256': 0x32,
+@@ -189,6 +191,8 @@ ALLOWED_KEY_SHA = {
+     # This two are set to 256 for compatibility, the right would be 512
+     keys.Ed25519            : ['256', '512'],
+     keys.Ed25519Public      : ['256', '512'],
++    keys.MLDSA              : ['256'],
++    keys.MLDSAPublic        : ['256'],
+     keys.X25519             : ['256', '512']
+ }
+ 
+diff --git a/scripts/imgtool/keys/__init__.py b/scripts/imgtool/keys/__init__.py
+index b37337a..83efea1 100644
+--- a/scripts/imgtool/keys/__init__.py
++++ b/scripts/imgtool/keys/__init__.py
+@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
+ 
+ from .ecdsa import ECDSA256P1, ECDSA384P1, ECDSA256P1Public, ECDSA384P1Public, ECDSAUsageError
+ from .ed25519 import Ed25519, Ed25519Public, Ed25519UsageError
++from .mldsa import MLDSA, MLDSAPublic, MLDSAUsageError, load_mldsa_pem
+ from .rsa import RSA, RSA_KEY_SIZES, RSAPublic, RSAUsageError
+ from .x25519 import X25519, X25519Public, X25519UsageError
+ 
+@@ -61,9 +62,15 @@ def load(path, passwd=None):
+     except ValueError:
+         # This seems to happen if the key is a public key, let's try
+         # loading it as a public key.
+-        pk = serialization.load_pem_public_key(
+-                raw_pem,
+-                backend=default_backend())
++        try:
++            pk = serialization.load_pem_public_key(
++                    raw_pem,
++                    backend=default_backend())
++        except ValueError:
++            mldsa_key = load_mldsa_pem(raw_pem)
++            if mldsa_key is not None:
++                return mldsa_key
++            raise
+ 
+     if isinstance(pk, RSAPrivateKey):
+         if pk.key_size not in RSA_KEY_SIZES:
+diff --git a/scripts/imgtool/keys/mldsa.py b/scripts/imgtool/keys/mldsa.py
+new file mode 100644
+index 0000000..2674262
+--- /dev/null
++++ b/scripts/imgtool/keys/mldsa.py
+@@ -0,0 +1,192 @@
++"""
++ML-DSA (FIPS 204) post-quantum key management via OpenSSL 3.5+.
++"""
++
++# SPDX-License-Identifier: Apache-2.0
++
++import os
++import subprocess
++import tempfile
++
++from .general import KeyClass
++
++
++class MLDSAUsageError(Exception):
++    pass
++
++
++MLDSA_PARAMS = {
++    'ML-DSA-44': {
++        'pk_len': 1312,
++        'sig_len': 2420,
++        'sig_type': 'ML_DSA_44',
++        'sig_tlv': 'ML_DSA_44',
++    },
++    'ML-DSA-65': {
++        'pk_len': 1952,
++        'sig_len': 3309,
++        'sig_type': 'ML_DSA_65',
++        'sig_tlv': 'ML_DSA_65',
++    },
++}
++
++
++def _detect_mldsa_alg(pem_bytes):
++    """Detect whether PEM contains an ML-DSA-44 or ML-DSA-65 key via openssl."""
++    with tempfile.NamedTemporaryFile(suffix='.pem', delete=False) as tf:
++        tf.write(pem_bytes)
++        path = tf.name
++    try:
++        for extra in ([], ['-pubin']):
++            p = subprocess.run(
++                ['openssl', 'pkey', '-in', path, *extra, '-text', '-noout'],
++                capture_output=True, text=True
++            )
++            if p.returncode == 0:
++                out = p.stdout
++                for alg in ('ML-DSA-44', 'ML-DSA-65'):
++                    if alg in out:
++                        is_priv = (extra == []) and ('priv:' in out or 'seed:' in out)
++                        return alg, is_priv
++        return None, False
++    finally:
++        os.unlink(path)
++
++
++def load_mldsa_pem(pem_bytes):
++    """Return an MLDSA / MLDSAPublic key object if pem_bytes is ML-DSA, else None."""
++    alg, is_priv = _detect_mldsa_alg(pem_bytes)
++    if alg is None:
++        return None
++    if is_priv:
++        return MLDSA(alg, pem_bytes)
++    return MLDSAPublic(alg, pem_bytes)
++
++
++class MLDSAPublic(KeyClass):
++    def __init__(self, alg, pem_bytes):
++        if alg not in MLDSA_PARAMS:
++            raise MLDSAUsageError(f"Unsupported ML-DSA parameter set: {alg}")
++        self.alg = alg
++        self.params = MLDSA_PARAMS[alg]
++        self.pem_bytes = pem_bytes
++        self._raw_pub = None
++
++    def shortname(self):
++        return "mldsa"
++
++    def _unsupported(self, name):
++        raise MLDSAUsageError(f"Operation {name} requires private key")
++
++    def _extract_pub_der(self):
++        with tempfile.NamedTemporaryFile(suffix='.pem', delete=False) as tf:
++            tf.write(self.pem_bytes)
++            path = tf.name
++        try:
++            args = ['openssl', 'pkey', '-in', path, '-pubout', '-outform', 'DER']
++            if not isinstance(self, MLDSA):
++                args.insert(3, '-pubin')
++            return subprocess.check_output(args, stderr=subprocess.DEVNULL)
++        finally:
++            os.unlink(path)
++
++    def get_public_bytes(self):
++        """Return raw FIPS 204 ML-DSA public key bytes (no SPKI/ASN.1 wrapper)."""
++        if self._raw_pub is None:
++            der = self._extract_pub_der()
++            pk_len = self.params['pk_len']
++            if len(der) < pk_len:
++                raise MLDSAUsageError(f"Unexpected SPKI DER length {len(der)} for {self.alg}")
++            self._raw_pub = der[-pk_len:]
++        return self._raw_pub
++
++    def get_public_pem(self):
++        with tempfile.NamedTemporaryFile(suffix='.pem', delete=False) as tf:
++            tf.write(self.pem_bytes)
++            path = tf.name
++        try:
++            args = ['openssl', 'pkey', '-in', path, '-pubout', '-outform', 'PEM']
++            if not isinstance(self, MLDSA):
++                args.insert(3, '-pubin')
++            return subprocess.check_output(args, stderr=subprocess.DEVNULL)
++        finally:
++            os.unlink(path)
++
++    def get_private_bytes(self, minimal, format):
++        self._unsupported('get_private_bytes')
++
++    def export_private(self, path, passwd=None):
++        self._unsupported('export_private')
++
++    def export_public(self, path):
++        with open(path, 'wb') as f:
++            f.write(self.get_public_pem())
++
++    def sig_type(self):
++        return self.params['sig_type']
++
++    def sig_tlv(self):
++        return self.params['sig_tlv']
++
++    def sig_len(self):
++        return self.params['sig_len']
++
++    def verify_digest(self, signature, digest):
++        with tempfile.TemporaryDirectory() as d:
++            pub_path = os.path.join(d, 'pub.pem')
++            msg_path = os.path.join(d, 'msg.bin')
++            sig_path = os.path.join(d, 'sig.bin')
++            with open(pub_path, 'wb') as f:
++                f.write(self.get_public_pem())
++            with open(msg_path, 'wb') as f:
++                f.write(digest)
++            with open(sig_path, 'wb') as f:
++                f.write(signature)
++            p = subprocess.run(
++                ['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', pub_path,
++                 '-rawin', '-in', msg_path, '-sigfile', sig_path],
++                capture_output=True
++            )
++            if p.returncode != 0:
++                raise ValueError(f"{self.alg} signature verification failed")
++
++
++class MLDSA(MLDSAPublic):
++    """Wrapper around an OpenSSL 3.5+ ML-DSA private key."""
++
++    @staticmethod
++    def generate(alg='ML-DSA-44'):
++        pem = subprocess.check_output(
++            ['openssl', 'genpkey', '-algorithm', alg],
++            stderr=subprocess.DEVNULL
++        )
++        return MLDSA(alg, pem)
++
++    def export_private(self, path, passwd=None):
++        if passwd is not None:
++            raise MLDSAUsageError("Password-protected ML-DSA export is not supported in PoC")
++        with open(path, 'wb') as f:
++            f.write(self.pem_bytes)
++
++    def sign_digest(self, digest):
++        """Sign the image SHA-256 digest with pure FIPS 204 ML-DSA (empty context)."""
++        with tempfile.TemporaryDirectory() as d:
++            key_path = os.path.join(d, 'sk.pem')
++            msg_path = os.path.join(d, 'msg.bin')
++            sig_path = os.path.join(d, 'sig.bin')
++            with open(key_path, 'wb') as f:
++                f.write(self.pem_bytes)
++            with open(msg_path, 'wb') as f:
++                f.write(digest)
++            subprocess.check_call(
++                ['openssl', 'pkeyutl', '-sign', '-inkey', key_path,
++                 '-rawin', '-in', msg_path, '-out', sig_path],
++                stderr=subprocess.DEVNULL
++            )
++            with open(sig_path, 'rb') as f:
++                sig = f.read()
++            if len(sig) != self.params['sig_len']:
++                raise MLDSAUsageError(
++                    f"Expected {self.params['sig_len']} B {self.alg} sig, got {len(sig)}"
++                )
++            return sig
+diff --git a/scripts/imgtool/main.py b/scripts/imgtool/main.py
+index 62b3296..f3d0021 100755
+--- a/scripts/imgtool/main.py
++++ b/scripts/imgtool/main.py
+@@ -60,6 +60,14 @@ def gen_ed25519(keyfile, passwd):
+     keys.Ed25519.generate().export_private(path=keyfile, passwd=passwd)
+ 
+ 
++def gen_mldsa44(keyfile, passwd):
++    keys.MLDSA.generate('ML-DSA-44').export_private(path=keyfile, passwd=passwd)
++
++
++def gen_mldsa65(keyfile, passwd):
++    keys.MLDSA.generate('ML-DSA-65').export_private(path=keyfile, passwd=passwd)
++
++
+ def gen_x25519(keyfile, passwd):
+     keys.X25519.generate().export_private(path=keyfile, passwd=passwd)
+ 
+@@ -84,6 +92,8 @@ keygens = {
+     'ecdsa-p256': gen_ecdsa_p256,
+     'ecdsa-p384': gen_ecdsa_p384,
+     'ed25519':    gen_ed25519,
++    'mldsa44':    gen_mldsa44,
++    'mldsa65':    gen_mldsa65,
+     'x25519':     gen_x25519,
+ }
+ valid_formats = ['openssl', 'pkcs8']
